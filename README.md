@@ -29,7 +29,7 @@ The latest local runtime capture found is dated 2026-12-04 and reports `Mesa 27.
 - **Modern Vulkan workload support:** the local capture advertises Vulkan 1.4 and extensions for dynamic rendering, synchronization2, timeline semaphores, descriptor indexing/update-after-bind, descriptor buffers and heaps, placed memory, multiview, indirect draw counts, buffer device address, pipeline libraries, and host image copy. Applications must still query the exact features they need.
 - **Robustness and diagnostics:** robustness features and Kbase device-fault reporting are exposed. Focused device tests exist for selected paths, but a passing focused test is not full extension conformance.
 - **Shading rate:** the G925 path supports tested static and dynamic fragment shading rates up to 4x4. Primitive shading rate and shading-rate attachments are not supported by this path.
-- **Compressed textures:** BC1–BC7 have GPU decode/transcode paths for formats that cannot be sampled directly; default target formats are listed below. AFRC is opt-in and lossy.
+- **Compressed textures:** BC1–BC3 use native hardware decoding on G925; BC4–BC7 use GPU emulation when their decoder is unavailable, with carrier mappings listed below. AFRC is opt-in and lossy.
 - **Windows-game compatibility checks:** the current runtime capture reports passing hard-requirement matrices for DXVK, vkd3d, and Bachata S4. These checks show compatibility requirements reported by those matrices; they do not prove every title renders correctly or runs without glitches.
 
 ## Renderer status and visual limitations
@@ -86,6 +86,7 @@ The 2026-12-04 runtime capture agrees with the current G925 source profile for t
 | Runtime-capture limit | Value |
 |---|---:|
 | Maximum image dimensions (1D / 2D / 3D / cube) | 16,384 |
+| `mipmapPrecisionBits` | 8 |
 | Maximum image array layers | 4,096 |
 | Maximum storage-buffer range | 2,147,483,648 bytes |
 | Maximum texel-buffer elements | 268,435,456 |
@@ -102,7 +103,7 @@ Reported Vulkan capacities and limits describe what the driver advertises. Actua
 
 ## Vulkan features and important gaps
 
-Feature groups reported by the G925 capture include geometry and tessellation shaders, multi-viewport rendering, sample-rate shading, wide lines, logic operations, pipeline statistics queries, 8/16/64-bit shader data paths, descriptor indexing and update-after-bind, buffer device address, timeline semaphores, Vulkan memory model, dynamic rendering, synchronization2, multiview, host image copy, inline uniform blocks, and ASTC HDR/decode-mode support. Feature bits are queried individually; the presence of a corresponding extension in the inventory does not imply all optional features are enabled.
+Feature groups reported by the G925 capture include geometry and tessellation shaders, multi-viewport rendering, sample-rate shading, wide lines, logic operations, pipeline statistics queries, 8/16/64-bit shader data paths, descriptor indexing and update-after-bind, buffer device address, timeline semaphores, Vulkan memory model, dynamic rendering, synchronization2, multiview, host image copy, inline uniform blocks, and BC, ETC2, ASTC LDR/HDR texture-compression and ASTC decode-mode support. Feature bits are queried individually; the presence of a corresponding extension in the inventory does not imply all optional features are enabled.
 
 Known scope limits for this build include:
 
@@ -113,43 +114,43 @@ Known scope limits for this build include:
 - Custom sample locations are not advertised. Fragment shading-rate attachments and primitive shading rates are unavailable on the tested G925 path.
 - Image correctness, stability, and performance can vary; visible glitches and workload-specific device-loss/OOM conditions remain possible.
 
-## BCn texture emulation
+## BCn texture support and emulation
 
-When direct sampling is unavailable, the driver decodes BC texture data into a GPU shadow image:
+The G925 source path uses hardware decoding for BC1–BC3. BC4–BC7 formats that lack a hardware decoder are sampled through a hidden carrier image populated by a compute transcoder; the original BC blocks are retained in a separate plane for copy/readback behavior. Carrier selection follows the GPU's compressed-format capabilities.
 
-| Input format | Default decoded representation | Nominal decoded rate |
-|---|---|---:|
-| BC1 | ETC2 RGB | 4 bits/texel |
-| BC2 / BC3 | ETC2 RGBA | 8 bits/texel |
-| BC4 | EAC R11 | 4 bits/texel |
-| BC5 | EAC RG11 | 8 bits/texel |
-| BC6H | ASTC 4x4 HDR | 8 bits/texel |
-| BC7 | ASTC 4x4 LDR | 8 bits/texel |
+The December 4, 2026 capture reports `textureCompressionBC`, `textureCompressionETC2`, `textureCompressionASTC_LDR`, and `textureCompressionASTC_HDR` as `true`. It lists all 16 BC1–BC7 format variants. Every listed BC format reports `linear=0x0001d401`, `optimal=0x0001d401`, and `buffer=0x00000000`: sampled-image access, linear and min/max filtering, blit source, and transfer source/destination are set; blit destination and buffer features are not.
 
-### Nominal decoded footprint per mip level
+| BC input | G925 path / carrier |
+|---|---|
+| BC1 RGB/RGBA, UNORM/SRGB | Native BC1–BC3 hardware decode |
+| BC2, BC3 UNORM/SRGB | Native BC1–BC3 hardware decode |
+| BC4 UNORM | BC3 UNORM carrier; the view reads the red channel from alpha |
+| BC4 SNORM | `R8_SNORM` |
+| BC5 UNORM | `EAC_R11G11_UNORM_BLOCK` |
+| BC5 SNORM | `R8G8_SNORM` |
+| BC6H UFLOAT | `B10G11R11_UFLOAT_PACK32` (reduced precision) |
+| BC6H SFLOAT | `R16G16B16A16_SFLOAT` |
+| BC7 UNORM/SRGB | ASTC 6x6 when ASTC LDR is supported; the capture reports ASTC LDR support. The source labels this transcoder experimental. |
 
-For square images, the following estimates count complete 4x4 output blocks (8 bytes at 4 bits/texel; 16 bytes at 8 bits/texel). Dimensions below 4x4 still occupy at least one block.
+`PANVK_NO_BC_EMU=1` disables BC emulation. The current source has no per-format BC carrier or mip-priority environment controls.
 
-| Image dimensions | 4 bits/texel | 8 bits/texel |
-|---:|---:|---:|
-| 1x1 | 8 B | 16 B |
-| 2x2 | 8 B | 16 B |
-| 4x4 | 8 B | 16 B |
-| 8x8 | 32 B | 64 B |
-| 16x16 | 128 B | 256 B |
-| 32x32 | 512 B | 1 KiB |
-| 64x64 | 2 KiB | 4 KiB |
-| 128x128 | 8 KiB | 16 KiB |
-| 256x256 | 32 KiB | 64 KiB |
-| 512x512 | 128 KiB | 256 KiB |
-| 1Kx1K | 512 KiB | 1 MiB |
-| 2Kx2K | 2 MiB | 4 MiB |
-| 4Kx4K | 8 MiB | 16 MiB |
-| 8Kx8K | 32 MiB | 64 MiB |
+### Mip levels and carrier-footprint estimates
 
-These are per-level estimates, not measured allocations. Sum the mip levels for a full chain. They exclude tiling/alignment padding and any retained raw BC source plane. `PANVK_BC_ETC=0` selects ASTC for BC1 (8 bits/texel); BC2/BC3 use ASTC unless an eligible AFRC coding unit is selected. AFRC allocation depends on its coding unit and image layout. `PANVK_BC_EAC=0` selects R8/RG8 for BC4/BC5 (8/16 bits per texel, or 64/128 MiB at 8Kx8K).
+The capture reports `maxImageDimension2D=16384` and `mipmapPrecisionBits=8`. The latter is LOD precision, not a mip-count limit. A full square 16,384x16,384 2D mip chain has 15 levels (level 0 through 14), with each dimension halved down to 1x1.
 
-`PANVK_BC_MIP_PRIORITY=1` (default) schedules the smallest mip levels first for multi-mip BC upload, copy, and zero-initialization decode batches, with a write dependency between levels. Set it to `0` to disable the ordering. This prioritizes decode work only: it is not residency streaming, does not defer full-resolution allocation, and all requested mips still need decoding. `PANVK_BC_DIRECT_UPLOAD`, `PANVK_BC_KEEP_RAW`, `PANVK_BC_LINEAR`, and `PANVK_BC_AFRC` control other paths; see [runtime options](./envar.md). BC image quality and performance are workload-dependent. The new mip-priority path has not yet been validated on the target G925 device.
+The table estimates carrier storage for one 16,384x16,384 mip level and for that full 15-level chain. Compressed sizes use complete blocks (including at least one block for dimensions smaller than a block); uncompressed sizes use bytes per texel. These are arithmetic estimates, not measured Vulkan allocations.
+
+| G925 carrier path | Carrier storage | One 16K mip | Full 15-level chain |
+|---|---:|---:|---:|
+| BC1 native | 8 B per 4x4 block | 128 MiB | 170.67 MiB |
+| BC2/BC3 native; BC4 UNORM to BC3; BC5 UNORM to EAC RG11 | 16 B per 4x4 block | 256 MiB | 341.33 MiB |
+| BC7 to ASTC 6x6 | 16 B per 6x6 block | 113.81 MiB | 151.78 MiB |
+| BC4 SNORM to R8 | 1 B per texel | 256 MiB | 341.33 MiB |
+| BC5 SNORM to R8G8 | 2 B per texel | 512 MiB | 682.67 MiB |
+| BC6H UFLOAT to B10G11R11 | 4 B per texel | 1 GiB | 1.33 GiB |
+| BC6H SFLOAT to RGBA16F | 8 B per texel | 2 GiB | 2.67 GiB |
+
+The full-chain values sum each level from 16,384x16,384 through 1x1. They exclude tiling/alignment padding and, for emulated formats, the retained raw BC source plane; actual allocations also depend on image layout and device memory pressure. BC image quality and performance are workload-dependent.
 
 ### Emulator test setup checklist
 
