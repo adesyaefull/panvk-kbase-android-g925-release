@@ -1,0 +1,720 @@
+/*
+ * Copyright © 2024 Collabora Ltd.
+ *
+ * Derived from tu_cmd_buffer.c which is:
+ * Copyright © 2016 Red Hat.
+ * Copyright © 2016 Bas Nieuwenhuizen
+ * Copyright © 2015 Intel Corporation
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "genxml/gen_macros.h"
+
+#include "panvk_buffer.h"
+#include "panvk_cmd_alloc.h"
+#include "panvk_cmd_buffer.h"
+#include "panvk_cmd_desc_state.h"
+#include "panvk_entrypoints.h"
+#include "panvk_priv_bo.h"
+
+#include "pan_pool.h"
+
+#include "util/rounding.h"
+
+#include "vk_alloc.h"
+#include "vk_command_buffer.h"
+#include "vk_command_pool.h"
+
+static void
+cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
+                         const VkBindDescriptorSetsInfoKHR *info)
+{
+   unsigned dynoffset_idx = 0;
+   for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
+      unsigned set_idx = i + info->firstSet;
+      VK_FROM_HANDLE(panvk_descriptor_set, set, info->pDescriptorSets[i]);
+
+      /* Invalidate the push set. */
+      if (desc_state->sets[set_idx] &&
+          desc_state->sets[set_idx] == desc_state->push_sets[set_idx])
+         desc_state->push_sets[set_idx]->descs.dev = 0;
+
+      desc_state->sets[set_idx] = set;
+#if PAN_ARCH >= 9
+      desc_state->descriptor_buffer_sets[set_idx].bound = false;
+#endif
+
+      if (set) {
+         for (unsigned b = 0; b < set->layout->dyn_buf_count; b++) {
+            desc_state->dyn_buf_offsets[set_idx][b] =
+               info->pDynamicOffsets[dynoffset_idx++];
+         }
+         desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
+      }
+   }
+
+   assert(dynoffset_idx == info->dynamicOffsetCount);
+}
+
+static struct panvk_descriptor_set *
+cmd_get_push_desc_set(struct vk_command_buffer *vk_cmdbuf,
+                      struct panvk_descriptor_state *desc_state,
+                      uint32_t set_idx)
+{
+   struct panvk_cmd_buffer *cmdbuf =
+      container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
+   struct panvk_cmd_pool *pool =
+      container_of(cmdbuf->vk.pool, struct panvk_cmd_pool, vk);
+   struct panvk_push_set *push_set;
+
+   assert(set_idx < MAX_SETS);
+
+   if (likely(desc_state->push_sets[set_idx])) {
+      push_set = container_of(desc_state->push_sets[set_idx],
+                              struct panvk_push_set, set);
+   } else if (!list_is_empty(&pool->push_sets)) {
+      push_set =
+         list_first_entry(&pool->push_sets, struct panvk_push_set, base.node);
+      list_del(&push_set->base.node);
+      list_addtail(&push_set->base.node, &cmdbuf->push_sets);
+      if (push_set->desc_capacity)
+         memset(push_set->descs, 0,
+                push_set->desc_capacity * sizeof(*push_set->descs));
+   } else {
+      push_set = vk_zalloc(&pool->vk.alloc, sizeof(*push_set), 8,
+                           VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (unlikely(!push_set)) {
+         vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
+      list_addtail(&push_set->base.node, &cmdbuf->push_sets);
+   }
+
+   if (desc_state->push_sets[set_idx] == NULL) {
+      desc_state->push_sets[set_idx] = &push_set->set;
+      push_set->set.descs.host = push_set->descs;
+      /* Descriptor writes look the device up through the set (null descriptors). */
+      push_set->set.base.device = cmdbuf->vk.base.device;
+   }
+
+   struct panvk_descriptor_set *set = desc_state->push_sets[set_idx];
+
+   /* Pushing descriptors replaces whatever sets are bound */
+   desc_state->sets[set_idx] = set;
+#if PAN_ARCH >= 9
+   desc_state->descriptor_buffer_sets[set_idx].bound = false;
+#endif
+
+   BITSET_SET(desc_state->dirty_push_sets, set_idx);
+   return set;
+}
+
+static struct panvk_descriptor_set *
+cmd_prepare_push_desc_set(struct panvk_cmd_buffer *cmdbuf,
+                          struct panvk_descriptor_state *desc_state,
+                          uint32_t set_idx,
+                          const struct panvk_descriptor_set_layout *layout)
+{
+   struct panvk_descriptor_set *set =
+      cmd_get_push_desc_set(&cmdbuf->vk, desc_state, set_idx);
+   if (!set)
+      return NULL;
+
+   struct panvk_push_set *push_set =
+      container_of(set, struct panvk_push_set, set);
+   if (layout->desc_count > push_set->desc_capacity) {
+      struct panvk_cmd_pool *pool =
+         container_of(cmdbuf->vk.pool, struct panvk_cmd_pool, vk);
+      uint32_t old_capacity = push_set->desc_capacity;
+      size_t size = (size_t)layout->desc_count * sizeof(*push_set->descs);
+      struct panvk_opaque_desc *descs =
+         vk_realloc(&pool->vk.alloc, push_set->descs, size, 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!descs) {
+         vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
+
+      memset(descs + old_capacity, 0,
+             (layout->desc_count - old_capacity) * sizeof(*descs));
+      push_set->descs = descs;
+      push_set->desc_capacity = layout->desc_count;
+      push_set->base.aux_data = descs;
+      set->descs.host = descs;
+   }
+
+   set->layout = layout;
+   set->desc_count = layout->desc_count;
+   return set;
+}
+
+#if PAN_ARCH < 9
+VkResult
+panvk_per_arch(cmd_prepare_dyn_ssbos)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader_desc_info *desc_info,
+   struct panvk_shader_desc_state *shader_desc_state)
+{
+   shader_desc_state->dyn_ssbos = 0;
+
+   if (!desc_info->dyn_ssbos.count)
+      return VK_SUCCESS;
+
+   struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, desc_info->dyn_ssbos.count * PANVK_DESCRIPTOR_SIZE,
+      PANVK_DESCRIPTOR_SIZE);
+   if (!ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   struct panvk_ssbo_addr *ssbos = ptr.cpu;
+   for (uint32_t i = 0; i < desc_info->dyn_ssbos.count; i++) {
+      uint32_t src_handle = desc_info->dyn_ssbos.map[i];
+      uint32_t set_idx = COPY_DESC_HANDLE_EXTRACT_TABLE(src_handle);
+      uint32_t dyn_buf_idx = COPY_DESC_HANDLE_EXTRACT_INDEX(src_handle);
+      const struct panvk_descriptor_set *set = desc_state->sets[set_idx];
+      const uint32_t dyn_buf_offset =
+         desc_state->dyn_buf_offsets[set_idx][dyn_buf_idx];
+
+      assert(set_idx < MAX_SETS);
+      assert(set);
+
+      ssbos[i] = (struct panvk_ssbo_addr){
+         .base_addr = set->dyn_bufs[dyn_buf_idx].dev_addr + dyn_buf_offset,
+         .size = set->dyn_bufs[dyn_buf_idx].size,
+      };
+   }
+
+   shader_desc_state->dyn_ssbos = ptr.gpu;
+   return VK_SUCCESS;
+}
+
+static void
+panvk_cmd_fill_dyn_ubos(const struct panvk_descriptor_state *desc_state,
+                        const struct panvk_shader_desc_info *desc_info,
+                        struct mali_uniform_buffer_packed *ubos,
+                        uint32_t ubo_count)
+{
+   for (uint32_t i = 0; i < desc_info->dyn_ubos.count; i++) {
+      uint32_t src_handle = desc_info->dyn_ubos.map[i];
+      uint32_t set_idx = COPY_DESC_HANDLE_EXTRACT_TABLE(src_handle);
+      uint32_t dyn_buf_idx = COPY_DESC_HANDLE_EXTRACT_INDEX(src_handle);
+      uint32_t ubo_idx =
+         i + desc_info->others.count[PANVK_BIFROST_DESC_TABLE_UBO];
+      const struct panvk_descriptor_set *set = desc_state->sets[set_idx];
+      const uint32_t dyn_buf_offset =
+         desc_state->dyn_buf_offsets[set_idx][dyn_buf_idx];
+
+      assert(set_idx < MAX_SETS);
+      assert(set);
+      assert(ubo_idx < ubo_count);
+
+      pan_pack(&ubos[ubo_idx], UNIFORM_BUFFER, cfg) {
+         cfg.pointer = set->dyn_bufs[dyn_buf_idx].dev_addr + dyn_buf_offset;
+         cfg.entries = DIV_ROUND_UP(set->dyn_bufs[dyn_buf_idx].size, 16);
+      }
+   }
+}
+
+VkResult
+panvk_per_arch(cmd_prepare_shader_desc_tables)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader_desc_info *desc_info,
+   bool fill_image_table,
+   struct panvk_shader_desc_state *shader_desc_state)
+{
+   for (uint32_t i = 0; i < ARRAY_SIZE(desc_info->others.count); i++) {
+      uint32_t desc_count =
+         desc_info->others.count[i] +
+         (i == PANVK_BIFROST_DESC_TABLE_UBO ? desc_info->dyn_ubos.count : 0);
+      uint32_t desc_size =
+         i == PANVK_BIFROST_DESC_TABLE_UBO ? 8 : PANVK_DESCRIPTOR_SIZE;
+
+      if (!desc_count)
+         continue;
+
+      struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, desc_count * desc_size, PANVK_DESCRIPTOR_SIZE);
+      if (!ptr.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      shader_desc_state->tables[i] = ptr.gpu;
+      shader_desc_state->tables_cpu[i] = ptr.cpu;
+
+      if (i == PANVK_BIFROST_DESC_TABLE_UBO)
+         panvk_cmd_fill_dyn_ubos(desc_state, desc_info, ptr.cpu, desc_count);
+
+      /* The image table being actually the attribute table, this is handled
+       * separately for vertex shaders. */
+      if (i == PANVK_BIFROST_DESC_TABLE_IMG && fill_image_table) {
+         ptr = panvk_cmd_alloc_desc_array(cmdbuf, desc_count, ATTRIBUTE);
+         if (!ptr.gpu)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+         shader_desc_state->img_attrib_table = ptr.gpu;
+         shader_desc_state->img_attrib_table_cpu = ptr.cpu;
+      }
+   }
+
+   uint32_t tex_count =
+      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_TEXTURE];
+   uint32_t sampler_count =
+      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_SAMPLER];
+
+   if (tex_count && !sampler_count) {
+      struct pan_ptr sampler = panvk_cmd_alloc_desc(cmdbuf, SAMPLER);
+      if (!sampler.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      /* Emit a dummy sampler if we have to. */
+      pan_cast_and_pack(sampler.cpu, SAMPLER, cfg) {
+         cfg.clamp_integer_array_indices = false;
+      }
+
+      shader_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER] = sampler.gpu;
+      shader_desc_state->tables_cpu[PANVK_BIFROST_DESC_TABLE_SAMPLER] = sampler.cpu;
+   }
+
+   return VK_SUCCESS;
+}
+#else
+struct panvk_dyn_buf_range
+panvk_per_arch(cmd_get_dyn_buf)(
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader_desc_info *desc_info, uint32_t i)
+{
+   uint32_t src_handle = desc_info->dyn_bufs.map[i];
+   uint32_t set_idx = COPY_DESC_HANDLE_EXTRACT_TABLE(src_handle);
+   uint32_t dyn_buf_idx = COPY_DESC_HANDLE_EXTRACT_INDEX(src_handle);
+   const struct panvk_descriptor_set *set = desc_state->sets[set_idx];
+   const uint32_t dyn_buf_offset =
+      desc_state->dyn_buf_offsets[set_idx][dyn_buf_idx];
+   const bool is_ssbo =
+      desc_state->dyn_ssbos[set_idx] & BITFIELD_BIT(dyn_buf_idx);
+
+   assert(set_idx < MAX_SETS);
+   assert(set);
+
+   return (struct panvk_dyn_buf_range){
+      .address = set->dyn_bufs[dyn_buf_idx].dev_addr + dyn_buf_offset,
+      .size = align(set->dyn_bufs[dyn_buf_idx].size, is_ssbo ? 4 : 16),
+   };
+}
+
+void
+panvk_per_arch(cmd_fill_dyn_bufs)(
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader_desc_info *desc_info,
+   struct mali_buffer_packed *buffers)
+{
+   for (uint32_t i = 0; i < desc_info->dyn_bufs.count; i++) {
+      const struct panvk_dyn_buf_range range =
+         panvk_per_arch(cmd_get_dyn_buf)(desc_state, desc_info, i);
+
+      pan_pack(&buffers[i], BUFFER, cfg) {
+         cfg.size = range.size;
+         cfg.address = range.address;
+      }
+   }
+}
+
+VkResult
+panvk_per_arch(cmd_prepare_shader_res_table)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader_desc_info *desc_info,
+   struct panvk_shader_desc_state *shader_desc_state, uint32_t repeat_count)
+{
+   uint32_t first_unused_set = util_last_bit(desc_info->used_set_mask);
+   uint32_t res_count =
+      ALIGN_POT(desc_info->uses_heaps ? PANVK_HEAP_TABLE_END
+                                      : 1 + first_unused_set,
+                MALI_RESOURCE_TABLE_SIZE_ALIGNMENT);
+   struct pan_ptr ptr =
+      panvk_cmd_alloc_desc_array(cmdbuf, res_count * repeat_count, RESOURCE);
+   if (!ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   struct mali_resource_packed *res_table = ptr.cpu;
+
+   for (uint32_t r = 0; r < repeat_count; r++) {
+      uint64_t drv_set_addr = shader_desc_state->driver_set.dev_addr +
+                              (r * shader_desc_state->driver_set.size);
+      /* First entry is the driver set table, where we store the vertex
+       * attributes, the dummy sampler, the dynamic buffers and the vertex
+       * buffers. */
+      pan_pack(&res_table[0], RESOURCE, cfg) {
+         cfg.address = drv_set_addr;
+         cfg.size = shader_desc_state->driver_set.size;
+         cfg.contains_descriptors = cfg.size > 0;
+      }
+
+      for (uint32_t i = 0; i < first_unused_set; i++) {
+         const struct panvk_descriptor_set *set = desc_state->sets[i];
+
+         pan_pack(&res_table[i + 1], RESOURCE, cfg) {
+            if (desc_info->used_set_mask & BITFIELD_BIT(i)) {
+               if (desc_state->descriptor_buffer_sets[i].bound) {
+                  cfg.address = desc_state->descriptor_buffer_sets[i].addr;
+                  cfg.size = desc_state->descriptor_buffer_sets[i].size;
+               } else {
+                  assert(set);
+                  cfg.address = set->descs.dev;
+                  cfg.size = set->desc_count * PANVK_DESCRIPTOR_SIZE;
+               }
+               cfg.contains_descriptors = true;
+            } else {
+               cfg.address = 0;
+               cfg.contains_descriptors = false;
+               cfg.size = 0;
+            }
+         }
+      }
+      for (uint32_t i = first_unused_set + 1; i < res_count; i++) {
+         pan_pack(&res_table[i], RESOURCE, cfg) {
+            cfg.address = 0;
+            cfg.contains_descriptors = false;
+            cfg.size = 0;
+         }
+      }
+
+      if (desc_info->uses_heaps) {
+         static const uint32_t heap_tables[] = {
+            [PANVK_HEAP_RESOURCE] = PANVK_HEAP_RESOURCE_TABLE,
+            [PANVK_HEAP_SAMPLER] = PANVK_HEAP_SAMPLER_TABLE,
+         };
+
+         for (uint32_t h = 0; h < ARRAY_SIZE(heap_tables); h++) {
+            pan_pack(&res_table[heap_tables[h]], RESOURCE, cfg) {
+               cfg.address = desc_state->heaps[h].addr;
+               cfg.size = desc_state->heaps[h].size;
+               cfg.contains_descriptors = cfg.size > 0;
+            }
+         }
+
+         pan_pack(&res_table[PANVK_HEAP_EMBEDDED_TABLE], RESOURCE, cfg) {
+            cfg.address = panvk_priv_mem_dev_addr(
+               desc_info->embedded_samplers.descs);
+            cfg.size = desc_info->embedded_samplers.count *
+                       PANVK_DESCRIPTOR_SIZE;
+            cfg.contains_descriptors = true;
+         }
+      }
+
+      res_table += res_count;
+   }
+
+   shader_desc_state->res_table = ptr.gpu | res_count;
+   return VK_SUCCESS;
+}
+#endif
+
+VkResult
+panvk_per_arch(cmd_prepare_push_descs)(struct panvk_cmd_buffer *cmdbuf,
+                                       struct panvk_descriptor_state *desc_state,
+                                       uint32_t used_set_mask)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(desc_state->push_sets); i++) {
+      struct panvk_descriptor_set *push_set = desc_state->push_sets[i];
+
+      if (!(used_set_mask & BITFIELD_BIT(i)) || !push_set ||
+          desc_state->sets[i] != push_set || push_set->descs.dev ||
+          !BITSET_TEST(desc_state->dirty_push_sets, i))
+         continue;
+
+      struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, push_set->desc_count * PANVK_DESCRIPTOR_SIZE,
+         PANVK_DESCRIPTOR_SIZE);
+      if (!ptr.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      memcpy(ptr.cpu, push_set->descs.host,
+             push_set->desc_count * PANVK_DESCRIPTOR_SIZE);
+      push_set->descs.dev = ptr.gpu;
+
+      BITSET_CLEAR(desc_state->dirty_push_sets, i);
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBindDescriptorSets2KHR)(
+   VkCommandBuffer commandBuffer,
+   const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   /* TODO: Invalidate only if the shader tables are disturbed */
+   if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+      cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
+                               pBindDescriptorSetsInfo);
+
+      gfx_state_set_dirty(cmdbuf, DESC_STATE);
+#if PAN_ARCH >= 10
+      set_pushed_ubos_dirty(&cmdbuf->state.gfx);
+#endif
+   }
+
+   if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
+                               pBindDescriptorSetsInfo);
+
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
+   }
+}
+
+#if PAN_ARCH >= 9
+void
+panvk_per_arch(cmd_bind_desc_heap)(struct panvk_cmd_buffer *cmdbuf,
+                                   uint32_t heap,
+                                   const VkBindHeapInfoEXT *info)
+{
+   /* Heaps are shared by every bind point. */
+   struct panvk_descriptor_state *states[] = {
+      &cmdbuf->state.gfx.desc_state,
+      &cmdbuf->state.compute.desc_state,
+   };
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(states); i++) {
+      states[i]->heaps[heap].addr = info->heapRange.address;
+      states[i]->heaps[heap].size = info->heapRange.size;
+   }
+
+   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+   compute_state_set_dirty(cmdbuf, DESC_STATE);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBindSamplerHeapEXT)(VkCommandBuffer commandBuffer,
+                                      const VkBindHeapInfoEXT *pBindInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   panvk_per_arch(cmd_bind_desc_heap)(cmdbuf, PANVK_HEAP_SAMPLER, pBindInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBindResourceHeapEXT)(VkCommandBuffer commandBuffer,
+                                       const VkBindHeapInfoEXT *pBindInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   panvk_per_arch(cmd_bind_desc_heap)(cmdbuf, PANVK_HEAP_RESOURCE, pBindInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBindDescriptorBuffersEXT)(
+   VkCommandBuffer commandBuffer, uint32_t bufferCount,
+   const VkDescriptorBufferBindingInfoEXT *pBindingInfos)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   struct panvk_descriptor_state *states[] = {
+      &cmdbuf->state.gfx.desc_state,
+      &cmdbuf->state.compute.desc_state,
+   };
+
+   assert(bufferCount <= MAX_SETS);
+   for (uint32_t i = 0; i < bufferCount; i++) {
+      for (uint32_t s = 0; s < ARRAY_SIZE(states); s++)
+         states[s]->descriptor_buffers[i] = pBindingInfos[i].address;
+   }
+}
+
+static void
+cmd_set_descriptor_buffer_offsets(
+   struct panvk_descriptor_state *desc_state,
+   const VkSetDescriptorBufferOffsetsInfoEXT *info)
+{
+   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
+
+   for (uint32_t i = 0; i < info->setCount; i++) {
+      const uint32_t set_idx = info->firstSet + i;
+      const struct vk_descriptor_set_layout *vk_layout =
+         pipeline_layout->set_layouts[set_idx];
+      uint64_t addr = 0;
+      uint32_t size = 0;
+
+      if (vk_layout) {
+         const struct panvk_descriptor_set_layout *layout =
+            to_panvk_descriptor_set_layout(vk_layout);
+
+         assert(layout->flags &
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
+         addr = desc_state->descriptor_buffers[info->pBufferIndices[i]] +
+                info->pOffsets[i];
+         size = layout->desc_count * PANVK_DESCRIPTOR_SIZE;
+      }
+
+      desc_state->sets[set_idx] = NULL;
+      desc_state->descriptor_buffer_sets[set_idx].addr = addr;
+      desc_state->descriptor_buffer_sets[set_idx].size = size;
+      desc_state->descriptor_buffer_sets[set_idx].bound = true;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdSetDescriptorBufferOffsets2EXT)(
+   VkCommandBuffer commandBuffer,
+   const VkSetDescriptorBufferOffsetsInfoEXT *pInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   if (pInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+      cmd_set_descriptor_buffer_offsets(&cmdbuf->state.gfx.desc_state, pInfo);
+      gfx_state_set_dirty(cmdbuf, DESC_STATE);
+#if PAN_ARCH >= 10
+      set_pushed_ubos_dirty(&cmdbuf->state.gfx);
+#endif
+   }
+
+   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd_set_descriptor_buffer_offsets(&cmdbuf->state.compute.desc_state,
+                                        pInfo);
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
+   }
+}
+
+static void
+cmd_bind_embedded_samplers(struct panvk_descriptor_state *desc_state,
+                           uint32_t set_idx,
+                           const struct panvk_descriptor_set_layout *layout)
+{
+   desc_state->sets[set_idx] = NULL;
+   desc_state->descriptor_buffer_sets[set_idx].addr =
+      layout->embedded_samplers_bo->addr.dev;
+   desc_state->descriptor_buffer_sets[set_idx].size =
+      layout->desc_count * PANVK_DESCRIPTOR_SIZE;
+   desc_state->descriptor_buffer_sets[set_idx].bound = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBindDescriptorBufferEmbeddedSamplers2EXT)(
+   VkCommandBuffer commandBuffer,
+   const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *pInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, pInfo->layout);
+
+   assert(pInfo->set < MAX_SETS);
+   const struct panvk_descriptor_set_layout *layout =
+      to_panvk_descriptor_set_layout(pipeline_layout->set_layouts[pInfo->set]);
+   assert(layout->embedded_samplers_bo);
+
+   if (pInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+      cmd_bind_embedded_samplers(&cmdbuf->state.gfx.desc_state, pInfo->set,
+                                 layout);
+      gfx_state_set_dirty(cmdbuf, DESC_STATE);
+#if PAN_ARCH >= 10
+      set_pushed_ubos_dirty(&cmdbuf->state.gfx);
+#endif
+   }
+
+   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd_bind_embedded_samplers(&cmdbuf->state.compute.desc_state,
+                                 pInfo->set, layout);
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
+   }
+}
+
+void
+panvk_per_arch(cmd_inherit_desc_heaps)(struct panvk_cmd_buffer *cmdbuf,
+                                       const VkCommandBufferBeginInfo *info)
+{
+   if (cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+       !info->pInheritanceInfo)
+      return;
+
+   const VkCommandBufferInheritanceDescriptorHeapInfoEXT *heap_info =
+      vk_find_struct_const(info->pInheritanceInfo->pNext,
+                           COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT);
+   if (!heap_info)
+      return;
+
+   if (heap_info->pSamplerHeapBindInfo)
+      panvk_per_arch(cmd_bind_desc_heap)(cmdbuf, PANVK_HEAP_SAMPLER,
+                                         heap_info->pSamplerHeapBindInfo);
+   if (heap_info->pResourceHeapBindInfo)
+      panvk_per_arch(cmd_bind_desc_heap)(cmdbuf, PANVK_HEAP_RESOURCE,
+                                         heap_info->pResourceHeapBindInfo);
+}
+#endif
+
+static void
+push_desc_set_write(struct panvk_cmd_buffer *cmd,
+                    struct panvk_descriptor_state *desc,
+                    const VkPushDescriptorSetInfoKHR *info)
+{
+   VK_FROM_HANDLE(vk_pipeline_layout, playout, info->layout);
+
+   const struct panvk_descriptor_set_layout *set_layout =
+      to_panvk_descriptor_set_layout(playout->set_layouts[info->set]);
+
+   struct panvk_descriptor_set *push_set = cmd_prepare_push_desc_set(
+      cmd, desc, info->set, set_layout);
+   if (!push_set)
+      return;
+
+   for (uint32_t i = 0; i < info->descriptorWriteCount; i++)
+      panvk_per_arch(descriptor_set_write)(push_set,
+                                           &info->pDescriptorWrites[i], true);
+
+   push_set->descs.dev = 0;
+   push_set->layout = NULL;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdPushDescriptorSet2KHR)(
+   VkCommandBuffer commandBuffer,
+   const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+      push_desc_set_write(cmdbuf, &cmdbuf->state.gfx.desc_state,
+                          pPushDescriptorSetInfo);
+
+      gfx_state_set_dirty(cmdbuf, DESC_STATE);
+   }
+
+   if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      push_desc_set_write(cmdbuf, &cmdbuf->state.compute.desc_state,
+                          pPushDescriptorSetInfo);
+
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
+   VkCommandBuffer commandBuffer, const VkPushDescriptorSetWithTemplateInfoKHR
+                                     *pPushDescriptorSetWithTemplateInfo)
+{
+   VK_FROM_HANDLE(vk_descriptor_update_template, template,
+                  pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate);
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(vk_pipeline_layout, playout,
+                  pPushDescriptorSetWithTemplateInfo->layout);
+   const uint32_t set = pPushDescriptorSetWithTemplateInfo->set;
+   const struct panvk_descriptor_set_layout *set_layout =
+      to_panvk_descriptor_set_layout(playout->set_layouts[set]);
+   struct panvk_descriptor_state *desc_state =
+      panvk_cmd_get_desc_state(cmdbuf, template->bind_point);
+   struct panvk_descriptor_set *push_set = cmd_prepare_push_desc_set(
+      cmdbuf, desc_state, set, set_layout);
+   if (!push_set)
+      return;
+
+   panvk_per_arch(descriptor_set_write_template)(
+      push_set, template, pPushDescriptorSetWithTemplateInfo->pData, true);
+
+   push_set->descs.dev = 0;
+   push_set->layout = NULL;
+
+   if (template->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      gfx_state_set_dirty(cmdbuf, DESC_STATE);
+   else
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
+}

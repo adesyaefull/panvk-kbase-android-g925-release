@@ -4,25 +4,29 @@ PanVK is Mesa's Vulkan driver for Mali GPUs. This Android build targets the **Ma
 
 The **Android AArch64 ADPKG** is attached to the [Mesa 27.0.0-devel G925 release](https://github.com/adesyaefull/panvk-kbase-android-g925-mesa27/releases/tag/mesa27-g925-bc-mip-priority-20261029). That release page is the download location.
 
+The tracked source files from the local `panvk-9300` checkout are uploaded directly at repository root. To preserve existing files, the source copies of `README.md`, `LICENSE`, and `THIRD_PARTY_NOTICES.md` are named `MESA-README.md`, `MESA-LICENSE`, and `MESA-THIRD_PARTY_NOTICES.md`; the release README and existing license/notice files remain in place.
+
 ## Target
 
-| Item | G925 runtime capture |
+| Item | G925 source / runtime |
 |---|---|
 | GPU | Mali-G925 / Immortalis MC11 (`0xd8300010`) |
-| Driver | PanVK Kbase beta.13; Mesa 27.0.0-devel (`e2d83eff1c`) |
+| Driver | PanVK Kbase CSF; Mesa 27.0.0-devel (capture: `git-38c2493097`) |
 | Backend | **CSF only** |
-| Architecture coverage | CSF `PAN_ARCH` 11–14 in this source build; released package is for G925 `PAN_ARCH=13` |
-| Not included | Job Manager (JM) and architectures below 11 |
+| Architecture coverage | CSF `PAN_ARCH` 10–14 in this source build; released package is for G925 `PAN_ARCH=13` |
+| Not included | Job Manager (JM) and architectures below 10 |
 | Kernel interface | Mali Kbase (`/dev/mali0`) |
-| Package | Android AArch64, API 35 minimum |
-| Vulkan API reported | 1.4.363 |
+| Package | Android AArch64, API 31 minimum |
+| Vulkan API reported | 1.4.368 |
 | Vulkan conformance version | `0.0.0.0` |
+
+The latest local runtime capture found is dated 2026-12-02 and reports `Mesa 27.0.0-devel (git-38c2493097)`. The published source tree is from the local `panvk-9300` checkout at base commit `38c249309712a7932f77d4711f5c4a736c15c74a`, including its tracked worktree changes. The capture identifies the base commit but does not establish that every changed source file was present in the captured binary; runtime results below are therefore labeled as capture data, not as verification of every published source change.
 
 ## Driver highlights
 
 - **Kbase CSF execution:** Vulkan command buffers are translated into Mali CSF command streams. Graphics uses the vertex/tiler path; compute uses the compute path. The driver tracks queue completion and handles Kbase CSF notifications.
 - **Android graphics integration:** native-window swapchains are capped at four images; Android native-buffer presentation and `AHardwareBuffer` / gralloc import paths are present in the G925 driver.
-- **Modern Vulkan workload support:** the runtime advertises Vulkan 1.4 and extensions for dynamic rendering, synchronization2, timeline semaphores, descriptor indexing/update-after-bind, multiview, indirect draw counts, buffer device address, pipeline libraries, and host image copy. Applications must still query the exact features they need.
+- **Modern Vulkan workload support:** the local capture advertises Vulkan 1.4 and extensions for dynamic rendering, synchronization2, timeline semaphores, descriptor indexing/update-after-bind, descriptor buffers and heaps, placed memory, multiview, indirect draw counts, buffer device address, pipeline libraries, and host image copy. Applications must still query the exact features they need.
 - **Robustness and diagnostics:** robustness features and Kbase device-fault reporting are exposed. Focused device tests exist for selected paths, but a passing focused test is not full extension conformance.
 - **Shading rate:** the G925 path supports tested static and dynamic fragment shading rates up to 4x4. Primitive shading rate and shading-rate attachments are not supported by this path.
 - **Compressed textures:** BC1–BC7 have GPU decode/transcode paths for formats that cannot be sampled directly; default target formats are listed below. AFRC is opt-in and lossy.
@@ -30,23 +34,23 @@ The **Android AArch64 ADPKG** is attached to the [Mesa 27.0.0-devel G925 release
 
 ## Renderer status and visual limitations
 
-The G925 Vulkan capture identifies the active Vulkan driver as **PanVK-Mali-G925** (`driverName=panvk`) and reports Vulkan API **1.4.363**. Its compatibility summaries report:
+The G925 Vulkan capture identifies the active Vulkan driver as **PanVK-Mali-G925** (`driverName=panvk`) and reports Vulkan API **1.4.368**. Its compatibility summaries report:
 
 | Runtime requirement matrix | Hard requirements | Soft requirements |
 |---|---:|---:|
-| DXVK | 56/56 available | 33/38 available |
-| vkd3d / Proton path | 24/24 available | 67/76 available |
-| Bachata S4 | 0 hard missing | 7 soft missing |
+| DXVK | 56/56 available | 31/38 available |
+| vkd3d / Proton path | 24/24 available | 66/76 available |
+| Bachata S4 | 0 hard missing | 8 soft missing |
 
 **Renderer detection and passing hard-requirement checks do not mean image rendering is fully fixed.** The Vulkan renderer is recognized on the tested G925, and the reported matrices pass their hard requirements, but **visible graphical glitches/artifacts can still occur in rendered images**. Visual correctness is workload- and application-dependent; this build does not claim that remaining image glitches are fixed. The capture reports conformance version `0.0.0.0`; these matrices are not Vulkan CTS results.
 
 ## Memory, limits, and G925 tiler heap
 
-The runtime Vulkan capture reports two device-local memory heaps and three memory types. Heap sizes are the values returned by the driver; they are not a promise that all memory is free to allocate at once.
+The 2026-12-02 local runtime capture reports two device-local memory heaps and three memory types. Heap sizes are the values returned by the driver; they are not a promise that all memory is free to allocate at once.
 
 | Vulkan memory heap | Reported size | Approximate size | Flags |
 |---|---:|---:|---|
-| 0 | 11,759,542,272 bytes | 10.95 GiB | `DEVICE_LOCAL` |
+| 0 | 8,861,515,776 bytes | 8.25 GiB | `DEVICE_LOCAL` |
 | 1 | 104,857,600 bytes | 100 MiB | `DEVICE_LOCAL` |
 
 | Memory type | Heap | Reported properties |
@@ -67,15 +71,26 @@ These Vulkan memory heaps are separate from the Kbase tiler heap, which backs re
 
 The 512 MiB is the tiler-heap cap, **not additional memory on top of the Vulkan heaps**. Heap growth can still fail if a workload exceeds the cap or system memory is under pressure; previous G925 runs recorded tiler-heap OOM/device-loss behavior. The configured cap is not a guarantee that every render pass fits.
 
-Other values from the runtime capture and G925 build profile include:
+The local G925 source profile and the runtime capture report different values for several limits. The source-profile table describes the current `PAN_ARCH=13` code; the capture table records only what the 2026-12-02 runtime reported.
 
-| Limit | Value | Source |
-|---|---:|---|
-| Maximum allocation size | 8 GiB | G925 profile cap; not a `VkPhysicalDeviceLimits` field in the capture |
+| G925 source-profile limit | Value |
+|---|---:|
+| Maximum allocation size | 8 GiB |
+| Maximum image dimensions (1D / 2D / 3D / cube) | 16,384 |
+| Maximum image array layers | 4,096 |
 | Maximum storage-buffer range | 2 GiB |
 | Maximum texel-buffer elements | 268,435,456 |
 | Maximum memory allocations | 16,384 |
 | Maximum framebuffer / viewport dimensions | 16,384 × 16,384 |
+
+| Runtime-capture limit | Value |
+|---|---:|
+| Maximum image dimensions (1D / 2D / 3D / cube) | 65,536 |
+| Maximum image array layers | 65,536 |
+| Maximum storage-buffer range | 4,294,967,295 bytes |
+| Maximum texel-buffer elements | 134,217,728 |
+| Maximum memory allocations | 4,294,967,295 |
+| Maximum framebuffer / viewport dimensions | 65,536 × 65,536 |
 | Maximum push constants | 256 bytes |
 | Maximum bound descriptor sets | 7 |
 | Maximum compute workgroup invocations | 1,024 |
@@ -150,11 +165,11 @@ These are per-level estimates, not measured allocations. Sum the mip levels for 
 ## Vulkan extension inventory
 
 <details>
-<summary>Show all Vulkan extensions — 202 device + 16 instance</summary>
+<summary>Show all Vulkan extensions — 197 device + 10 instance</summary>
 
-The names and `specVersion` values below are from the G925 Mesa 27.0.0-devel runtime capture. Advertising an extension does not by itself establish complete feature support or conformance.
+The names and `specVersion` values below are from the local G925 Mesa 27.0.0-devel capture dated 2026-12-02 (`git-38c2493097`). Advertising an extension does not by itself establish complete feature support or conformance.
 
-### Device extensions (202)
+### Device extensions (197)
 
 | Extension | specVersion |
 |---|---:|
@@ -182,6 +197,8 @@ The names and `specVersion` values below are from the G925 Mesa 27.0.0-devel run
 | `VK_EXT_depth_clamp_zero_one` | 1 |
 | `VK_EXT_depth_clip_control` | 1 |
 | `VK_EXT_depth_clip_enable` | 1 |
+| `VK_EXT_descriptor_buffer` | 1 |
+| `VK_EXT_descriptor_heap` | 1 |
 | `VK_EXT_descriptor_indexing` | 2 |
 | `VK_EXT_device_address_binding_report` | 1 |
 | `VK_EXT_device_fault` | 2 |
@@ -214,18 +231,17 @@ The names and `specVersion` values below are from the G925 Mesa 27.0.0-devel run
 | `VK_EXT_map_memory_placed` | 1 |
 | `VK_EXT_memory_budget` | 1 |
 | `VK_EXT_memory_priority` | 1 |
+| `VK_EXT_mesh_shader` | 1 |
 | `VK_EXT_multi_draw` | 1 |
 | `VK_EXT_multisampled_render_to_single_sampled` | 1 |
 | `VK_EXT_mutable_descriptor_type` | 1 |
 | `VK_EXT_nested_command_buffer` | 1 |
 | `VK_EXT_non_seamless_cube_map` | 1 |
-| `VK_EXT_pageable_device_local_memory` | 1 |
 | `VK_EXT_physical_device_drm` | 1 |
 | `VK_EXT_pipeline_creation_cache_control` | 3 |
 | `VK_EXT_pipeline_creation_feedback` | 1 |
 | `VK_EXT_pipeline_protected_access` | 1 |
 | `VK_EXT_pipeline_robustness` | 1 |
-| `VK_EXT_present_timing` | 3 |
 | `VK_EXT_primitive_topology_list_restart` | 1 |
 | `VK_EXT_primitives_generated_query` | 1 |
 | `VK_EXT_private_data` | 1 |
@@ -250,7 +266,6 @@ The names and `specVersion` values below are from the G925 Mesa 27.0.0-devel run
 | `VK_EXT_shader_viewport_index_layer` | 1 |
 | `VK_EXT_subgroup_size_control` | 2 |
 | `VK_EXT_subpass_merge_feedback` | 2 |
-| `VK_EXT_swapchain_maintenance1` | 1 |
 | `VK_EXT_texel_buffer_alignment` | 1 |
 | `VK_EXT_texture_compression_astc_hdr` | 1 |
 | `VK_EXT_tooling_info` | 1 |
@@ -284,6 +299,7 @@ The names and `specVersion` values below are from the G925 Mesa 27.0.0-devel run
 | `VK_KHR_driver_properties` | 1 |
 | `VK_KHR_dynamic_rendering` | 1 |
 | `VK_KHR_dynamic_rendering_local_read` | 1 |
+| `VK_KHR_extended_flags` | 1 |
 | `VK_KHR_external_fence` | 1 |
 | `VK_KHR_external_fence_fd` | 1 |
 | `VK_KHR_external_memory` | 1 |
@@ -296,7 +312,6 @@ The names and `specVersion` values below are from the G925 Mesa 27.0.0-devel run
 | `VK_KHR_global_priority` | 1 |
 | `VK_KHR_image_format_list` | 1 |
 | `VK_KHR_imageless_framebuffer` | 1 |
-| `VK_KHR_incremental_present` | 2 |
 | `VK_KHR_index_type_uint8` | 1 |
 | `VK_KHR_internally_synchronized_queues` | 1 |
 | `VK_KHR_line_rasterization` | 1 |
@@ -314,12 +329,9 @@ The names and `specVersion` values below are from the G925 Mesa 27.0.0-devel run
 | `VK_KHR_maintenance9` | 1 |
 | `VK_KHR_map_memory2` | 1 |
 | `VK_KHR_multiview` | 1 |
+| `VK_KHR_pipeline_binary` | 1 |
 | `VK_KHR_pipeline_executable_properties` | 1 |
 | `VK_KHR_pipeline_library` | 1 |
-| `VK_KHR_present_id` | 1 |
-| `VK_KHR_present_id2` | 1 |
-| `VK_KHR_present_wait` | 1 |
-| `VK_KHR_present_wait2` | 1 |
 | `VK_KHR_push_descriptor` | 2 |
 | `VK_KHR_relaxed_block_layout` | 1 |
 | `VK_KHR_robustness2` | 1 |
@@ -348,8 +360,6 @@ The names and `specVersion` values below are from the G925 Mesa 27.0.0-devel run
 | `VK_KHR_spirv_1_4` | 1 |
 | `VK_KHR_storage_buffer_storage_class` | 1 |
 | `VK_KHR_swapchain` | 70 |
-| `VK_KHR_swapchain_maintenance1` | 1 |
-| `VK_KHR_swapchain_mutable_format` | 1 |
 | `VK_KHR_synchronization2` | 1 |
 | `VK_KHR_timeline_semaphore` | 2 |
 | `VK_KHR_unified_image_layouts` | 1 |
@@ -361,36 +371,31 @@ The names and `specVersion` values below are from the G925 Mesa 27.0.0-devel run
 | `VK_KHR_zero_initialize_workgroup_memory` | 1 |
 | `VK_VALVE_mutable_descriptor_type` | 1 |
 
-### Instance extensions (16)
+### Instance extensions (10)
 
 | Extension | specVersion |
 |---|---:|
 | `VK_EXT_debug_report` | 10 |
 | `VK_EXT_debug_utils` | 2 |
 | `VK_EXT_headless_surface` | 1 |
-| `VK_EXT_surface_maintenance1` | 1 |
-| `VK_EXT_swapchain_colorspace` | 5 |
 | `VK_KHR_android_surface` | 6 |
 | `VK_KHR_device_group_creation` | 1 |
 | `VK_KHR_external_fence_capabilities` | 1 |
 | `VK_KHR_external_memory_capabilities` | 1 |
 | `VK_KHR_external_semaphore_capabilities` | 1 |
 | `VK_KHR_get_physical_device_properties2` | 2 |
-| `VK_KHR_get_surface_capabilities2` | 1 |
 | `VK_KHR_surface` | 25 |
-| `VK_KHR_surface_maintenance1` | 1 |
-| `VK_KHR_xcb_surface` | 6 |
-| `VK_KHR_xlib_surface` | 6 |
-
 </details>
 
-The standalone [Vulkan extension inventory](./VULKAN-EXTENSIONS.md) includes capture metadata and the same extension list.
+This inventory reflects extensions returned by that local runtime capture and may differ across Android or WSI configurations.
 
 ## Credits
 
 Credits and source references for the driver work:
 
 - **Mesa source:** [Mesa upstream](https://gitlab.freedesktop.org/mesa/mesa), base commit [`e2d83eff1c715abf1bbad64fd0607a048c1336e6`](https://gitlab.freedesktop.org/mesa/mesa/-/tree/e2d83eff1c715abf1bbad64fd0607a048c1336e6).
+- **Local source tree:** [HicirTech/mesa-for-Dimensity, `panvk-9300` branch](https://github.com/HicirTech/mesa-for-Dimensity/tree/panvk-9300); its tracked source files are uploaded at this repository's root.
+- **Mali PanVK reference:** [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk).
 - **Earlier G925 project / Mesa predecessor:** [adesyaefull/panvk-kbase-android-g925](https://github.com/adesyaefull/panvk-kbase-android-g925) documents the experimental Mali-G925 (`PAN_ARCH=13`) Kbase CSF work, based on the G615 Kbase CSF beta.8 foundation from [zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android). Its README identifies Mesa commit [`5a07217f034b3e50d8c7c7794f97a2df1742613b`](https://gitlab.freedesktop.org/mesa/mesa/-/tree/5a07217f034b3e50d8c7c7794f97a2df1742613b) as its source base. This Mesa 27.0.0-devel publication uses the newer Mesa base above and is a separate source snapshot, not a continuation of that repository’s Git history.
 - **Kbase project foundation:** [zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android).
 - **CSF / Valhall reference:** [wonderkast02/panvk-g720-kbase-csf](https://github.com/wonderkast02/panvk-g720-kbase-csf/tree/d9cbb91e5df720f0a62c4b5010d96c327aec315f).
