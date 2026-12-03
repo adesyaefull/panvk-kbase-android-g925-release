@@ -1,10 +1,8 @@
 # PanVK for Mali-G925 — Mesa 27.0.0-devel
 
-PanVK is Mesa's Vulkan driver for Mali GPUs. This Android build targets the **Mali-G925 / Immortalis MC11** using the **Mali Kbase CSF (Command Stream Frontend)** backend. The published ADPKG is an experimental G925 build, not a Vulkan-conformant release.
+PanVK is Mesa's Vulkan driver for Mali GPUs. This Android build targets the **Mali-G925 / Immortalis MC11** using the **Mali Kbase CSF (Command Stream Frontend)** backend. The published ADPKG is an experimental G925 build and is not Vulkan-conformant.
 
-The **Android AArch64 ADPKG** is attached to the [Mesa 27.0.0-devel G925 release](https://github.com/adesyaefull/panvk-kbase-android-g925-mesa27/releases/tag/mesa27-g925-bc-mip-priority-20261029). That release page is the download location.
-
-The tracked source files from the local `panvk-9300` checkout are uploaded directly at repository root. The existing release README and root license/notice files are preserved.
+The tracked source files from the local Mesa checkout are uploaded directly at repository root. The existing README and root license/notice files are preserved.
 
 ## Target
 
@@ -13,22 +11,23 @@ The tracked source files from the local `panvk-9300` checkout are uploaded direc
 | GPU | Mali-G925 / Immortalis MC11 (`0xd8300010`) |
 | Driver | PanVK Kbase CSF; Mesa 27.0.0-devel (capture: `git-38c2493097`) |
 | Backend | **CSF only** |
-| Architecture coverage | CSF `PAN_ARCH` 10–14 in this source build; released package is for G925 `PAN_ARCH=13` |
+| Architecture coverage | CSF `PAN_ARCH` 10–14 in this source build; the ADPKG is for G925 `PAN_ARCH=13` |
 | Not included | Job Manager (JM) and architectures below 10 |
 | Kernel interface | Mali Kbase (`/dev/mali0`) |
 | Package | Android AArch64, API 31 minimum |
 | Vulkan API reported | 1.4.368 |
 | Vulkan conformance version | `0.0.0.0` |
 
-The latest local runtime capture found is dated 2026-12-04 and reports `Mesa 27.0.0-devel (git-38c2493097)`. The published source tree is from the local `panvk-9300` checkout at base commit `38c249309712a7932f77d4711f5c4a736c15c74a`, including its tracked worktree changes. The capture identifies the base commit but does not establish that every changed source file was present in the captured binary; runtime results below are therefore labeled as capture data, not as verification of every published source change.
+The latest local runtime capture found is dated 2026-12-04 and reports `Mesa 27.0.0-devel (git-38c2493097)`. The published source tree is from the local Mesa checkout at base commit `38c249309712a7932f77d4711f5c4a736c15c74a`, including its tracked worktree changes. The capture identifies the base commit but does not establish that every changed source file was present in the captured binary; runtime results below are therefore labeled as capture data, not as verification of every published source change.
 
 ## Driver highlights
 
 - **Kbase CSF execution:** Vulkan command buffers are translated into Mali CSF command streams. Graphics uses the vertex/tiler path; compute uses the compute path. The driver tracks queue completion and handles Kbase CSF notifications.
-- **Android graphics integration:** native-window swapchains are capped at four images; Android native-buffer presentation and `AHardwareBuffer` / gralloc import paths are present in the G925 driver.
-- **Modern Vulkan workload support:** the local capture advertises Vulkan 1.4 and extensions for dynamic rendering, synchronization2, timeline semaphores, descriptor indexing/update-after-bind, descriptor buffers and heaps, placed memory, multiview, indirect draw counts, buffer device address, pipeline libraries, and host image copy. Applications must still query the exact features they need.
+- **Android graphics integration:** native-window swapchains are capped at four images; Android native-buffer presentation, `AHardwareBuffer` / gralloc import, and the plain color-buffer usage hint for supported MediaTek Android devices are present in the G925 driver.
+- **Modern Vulkan workload support:** the local capture advertises Vulkan 1.4 and extensions for dynamic rendering, synchronization2, timeline semaphores, descriptor indexing/update-after-bind, descriptor buffers and heaps, placed memory, multiview, indirect draw counts, buffer device address, pipeline libraries, host image copy, mesh shaders, and shader objects. Applications must still query the exact features they need.
+- **Mesh/task shaders and shader objects:** the capture reports `VK_EXT_mesh_shader` with `meshShader`, `taskShader`, and `meshShaderQueries` enabled, plus `VK_EXT_shader_object` with `shaderObject` enabled. Multiview mesh shaders and mesh-shader fragment shading rate are not enabled.
 - **Robustness and diagnostics:** robustness features and Kbase device-fault reporting are exposed. Focused device tests exist for selected paths, but a passing focused test is not full extension conformance.
-- **Shading rate:** the G925 path supports tested static and dynamic fragment shading rates up to 4x4. Primitive shading rate and shading-rate attachments are not supported by this path.
+- **Shading rate:** the capture reports pipeline fragment shading rate, with source-profile fragment sizes up to 4x4. Primitive shading rate and shading-rate attachments are not enabled on this path.
 - **Compressed textures:** BC1–BC3 use native hardware decoding on G925; BC4–BC7 use GPU emulation when their decoder is unavailable, with carrier mappings listed below. AFRC is opt-in and lossy.
 - **Windows-game compatibility checks:** the current runtime capture reports passing hard-requirement matrices for DXVK, vkd3d, and Bachata S4. These checks show compatibility requirements reported by those matrices; they do not prove every title renders correctly or runs without glitches.
 
@@ -42,7 +41,7 @@ The G925 Vulkan capture identifies the active Vulkan driver as **PanVK-Mali-G925
 | vkd3d / Proton path | 24/24 available | 68/76 available |
 | Bachata S4 | 0 hard missing | 7 soft missing |
 
-**Renderer detection and passing hard-requirement checks do not mean image rendering is fully fixed.** The Vulkan renderer is recognized on the tested G925, and the reported matrices pass their hard requirements, but **visible graphical glitches/artifacts can still occur in rendered images**. Visual correctness is workload- and application-dependent; this build does not claim that remaining image glitches are fixed. The capture reports conformance version `0.0.0.0`; these matrices are not Vulkan CTS results.
+The plain-AHB color-buffer hint addresses issues #1–#3. That applies to those reported cases and does not guarantee that every application renders perfectly. The reported compatibility matrices do not establish visual correctness; the capture reports conformance version `0.0.0.0` and is not a Vulkan CTS result.
 
 ## Memory, limits, and G925 tiler heap
 
@@ -103,7 +102,7 @@ Reported Vulkan capacities and limits describe what the driver advertises. Actua
 
 ## Vulkan features and important gaps
 
-Feature groups reported by the G925 capture include geometry and tessellation shaders, multi-viewport rendering, sample-rate shading, wide lines, logic operations, pipeline statistics queries, 8/16/64-bit shader data paths, descriptor indexing and update-after-bind, buffer device address, timeline semaphores, Vulkan memory model, dynamic rendering, synchronization2, multiview, host image copy, inline uniform blocks, and BC, ETC2, ASTC LDR/HDR texture-compression and ASTC decode-mode support. Feature bits are queried individually; the presence of a corresponding extension in the inventory does not imply all optional features are enabled.
+Feature groups reported by the G925 capture include geometry, tessellation, mesh and task shaders; mesh-shader queries; shader objects; multi-draw; pipeline fragment shading rate; generated-primitive and pipeline-statistics queries; multi-viewport rendering; sample-rate shading; wide lines; logic operations; 8/16/64-bit shader data paths; descriptor indexing and update-after-bind; descriptor buffers and heaps; placed memory; buffer device address; timeline semaphores; Vulkan memory model; dynamic rendering; synchronization2; multiview; host image copy; inline uniform blocks; and BC, ETC2, ASTC LDR/HDR texture-compression and ASTC decode-mode support. Capture feature bits are enabled individually: mesh/task shaders, mesh-shader queries, shader objects, multi-draw, and pipeline fragment shading rate are true, while multiview mesh shaders, primitive fragment shading rate, and attachment fragment shading rate are false. The presence of an extension in the inventory does not imply all optional features are enabled.
 
 Known scope limits for this build include:
 
@@ -407,7 +406,7 @@ This inventory reflects extensions returned by that local runtime capture and ma
 Credits and source references for the driver work:
 
 - **Mesa source:** [Mesa upstream](https://gitlab.freedesktop.org/mesa/mesa), base commit [`e2d83eff1c715abf1bbad64fd0607a048c1336e6`](https://gitlab.freedesktop.org/mesa/mesa/-/tree/e2d83eff1c715abf1bbad64fd0607a048c1336e6).
-- **Local source tree:** [HicirTech/mesa-for-Dimensity, `panvk-9300` branch](https://github.com/HicirTech/mesa-for-Dimensity/tree/panvk-9300); its tracked source files are uploaded at this repository's root.
+- **Local source tree:** [HicirTech/mesa-for-Dimensity](https://github.com/HicirTech/mesa-for-Dimensity); its tracked source files are uploaded at this repository's root.
 - **Mali PanVK reference:** [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk).
 - **Earlier G925 project / Mesa predecessor:** [adesyaefull/panvk-kbase-android-g925](https://github.com/adesyaefull/panvk-kbase-android-g925) documents the experimental Mali-G925 (`PAN_ARCH=13`) Kbase CSF work, based on the G615 Kbase CSF beta.8 foundation from [zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android). Its README identifies Mesa commit [`5a07217f034b3e50d8c7c7794f97a2df1742613b`](https://gitlab.freedesktop.org/mesa/mesa/-/tree/5a07217f034b3e50d8c7c7794f97a2df1742613b) as its source base. This Mesa 27.0.0-devel publication uses the newer Mesa base above and is a separate source snapshot, not a continuation of that repository’s Git history.
 - **Kbase project foundation:** [zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android).
@@ -417,10 +416,7 @@ Credits and source references for the driver work:
 - **Optional BC compatibility reference:** [leegao/bcn_layer](https://github.com/leegao/bcn_layer/tree/50993a2d51772567de9c36de4d523652773f0899), pinned to commit `50993a2d51772567de9c36de4d523652773f0899`; reference only, not bundled.
 - **Kbase UAPI/register headers:** [Arm Mali software](https://github.com/ARM-software) and the other original authors named in the respective source headers.
 
-These are direct links to project and source references. Credits identify foundations and specific references; they do not claim every referenced repository is bundled or that every source file was copied. Mesa, Arm UAPI, and third-party components keep their own copyright and license terms. See [NOTICE.md](./NOTICE.md) for provenance and license details.
+These are direct links to project and source references. Credits identify foundations and specific references; they do not claim every referenced repository is bundled or that every source file was copied. Mesa, Arm UAPI, and third-party components keep their own copyright and license terms. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for provenance and license details.
 
 ## History and support
-
-- [CHANGELOG](./CHANGELOG.md) — complete local driver changelog, including experiments, rollbacks, build records, and validation history.
-- [SUPPORT](./SUPPORT.md) — reproduction and PanProbe, PanPlay, or ADB log collection steps.
-- [Report an issue](https://github.com/adesyaefull/panvk-kbase-android-g925-mesa27/issues/new?template=bug_report.yml) — include the exact driver build, reproduction steps, and relevant logs.
+- [Report an issue](https://github.com/adesyaefull/panvk-kbase-android-g925-release/issues/new) — include the exact driver build, reproduction steps, and relevant logs.
