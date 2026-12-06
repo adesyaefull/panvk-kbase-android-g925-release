@@ -289,3 +289,4 @@ These are direct links to project and source references. Credits identify founda
 
 ## History and support
 - [Report an issue](https://github.com/adesyaefull/panvk-kbase-android-g925-release/issues/new) — include the exact driver build, reproduction steps, and relevant logs.
+- Support if you like my work: https://sociabuzz.com/adesyaefull/tribe
