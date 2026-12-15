@@ -22,7 +22,7 @@ The latest local runtime capture found is dated 2026-12-04 and reports `Mesa 27.
 
 ### Emulator test setup checklist
 
-> [!IMPORTAN]
+> [!IMPORTANT]
 > **Before testing PanVK in an Android emulator:**
 >
 > - Turn **off** the emulator's **DRI3 Extension** and **BCn emulation** options.
