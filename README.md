@@ -20,7 +20,7 @@ The tracked source files from the local Mesa checkout are uploaded directly at r
 
 The latest local runtime capture found is dated 2026-12-04 and reports `Mesa 27.0.0-devel (git-38c2493097)`. The published source tree is from the local Mesa checkout at base commit `38c249309712a7932f77d4711f5c4a736c15c74a`, including its tracked worktree changes. The capture identifies the base commit but does not establish that every changed source file was present in the captured binary; runtime results below are therefore labeled as capture data, not as verification of every published source change.
 
-### Emulator test setup checklist
+### OPTIONAL Emulator PC test setup checklist
 
 > [!IMPORTANT]
 > **Before testing PanVK in an Android emulator:**
